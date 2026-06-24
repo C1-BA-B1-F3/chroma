@@ -1878,6 +1878,7 @@ pub enum WhereError {
 /// Records can be retrieved by their IDs or by a metadata filter. At least one of `ids` or `where`
 /// must be provided. Use `include` to specify which fields to return in the response.
 pub const STALE_READ_ERROR_NAME: &str = "StaleReadError";
+pub const CONDITIONAL_WRITE_CONFLICT_MESSAGE: &str = "conditional write conflict";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct OccReadToken {
