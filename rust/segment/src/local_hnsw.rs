@@ -865,11 +865,31 @@ async fn persist(
     guard: tokio::sync::RwLockWriteGuard<'_, Inner>,
 ) -> Result<tokio::sync::RwLockWriteGuard<'_, Inner>, LocalHnswSegmentWriterError> {
     if let Some(path) = guard.persist_path.as_ref() {
-        // Persist hnsw index.
-        guard
+        // Serialize index to memory buffers with correct sizes.
+        // This bypasses the buggy C++ persist_dirty() which doesn't extend
+        // persistent files after resize (issue #7090).
+        let hnsw_data = guard
             .index
-            .save()
+            .serialize_to_hnsw_data()
             .map_err(|_| LocalHnswSegmentWriterError::HnswIndexPersistError)?;
+
+        // Write each buffer to its corresponding file.
+        let header_path = Path::new(path).join("header.bin");
+        std::fs::write(&header_path, hnsw_data.header_buffer())
+            .map_err(|_| LocalHnswSegmentWriterError::HnswIndexPersistError)?;
+
+        let data_level0_path = Path::new(path).join("data_level0.bin");
+        std::fs::write(&data_level0_path, hnsw_data.data_level0_buffer())
+            .map_err(|_| LocalHnswSegmentWriterError::HnswIndexPersistError)?;
+
+        let length_path = Path::new(path).join("length.bin");
+        std::fs::write(&length_path, hnsw_data.length_buffer())
+            .map_err(|_| LocalHnswSegmentWriterError::HnswIndexPersistError)?;
+
+        let link_lists_path = Path::new(path).join("link_lists.bin");
+        std::fs::write(&link_lists_path, hnsw_data.link_list_buffer())
+            .map_err(|_| LocalHnswSegmentWriterError::HnswIndexPersistError)?;
+
         // Persist id map.
         let metadata_file_path = Path::new(path).join(METADATA_FILE);
 
@@ -981,5 +1001,86 @@ mod tests {
             42
         );
         assert_eq!(reader.index.inner.read().await.last_seen_seq_id, 42);
+    }
+
+    #[tokio::test]
+    async fn hnsw_index_survives_restart_after_resize() {
+        let sqlite = get_new_sqlite_db().await;
+        let persist_dir = tempfile::tempdir().expect("persist dir");
+        let persist_path = persist_dir.path().to_str().expect("utf-8 path").to_string();
+
+        let mut collection = Collection::test_collection(3);
+        collection.schema = Some(Schema::new_default(KnnIndex::Hnsw));
+
+        let vector_segment = Segment {
+            id: SegmentUuid::new(),
+            r#type: SegmentType::HnswLocalPersisted,
+            scope: SegmentScope::VECTOR,
+            collection: collection.collection_id,
+            metadata: None,
+            file_path: Default::default(),
+        };
+
+        let mut writer = LocalHnswSegmentWriter::from_segment(
+            &collection,
+            &vector_segment,
+            3,
+            Some(persist_path.clone()),
+            sqlite.clone(),
+        )
+        .await
+        .expect("writer");
+
+        // Add 1500 records — exceeds DEFAULT_MAX_ELEMENTS (100) and triggers
+        // resize + persist.  Before the fix the persisted data files were too
+        // small for the resized max_elements_, causing load to fail.
+        let records: Vec<LogRecord> = (0..1500)
+            .map(|i| LogRecord {
+                log_offset: i as i64 + 1,
+                record: OperationRecord {
+                    id: format!("id-{}", i),
+                    embedding: Some(vec![i as f32, (i + 1) as f32, (i + 2) as f32]),
+                    encoding: None,
+                    metadata: None,
+                    document: None,
+                    operation: Operation::Add,
+                },
+            })
+            .collect();
+
+        writer
+            .apply_log_chunk(Chunk::new(records.into()))
+            .await
+            .expect("apply log");
+
+        {
+            let guard = writer.index.inner.write().await;
+            drop(persist(guard).await.expect("persist"));
+        }
+
+        // Simulate server restart: drop writer, create reader from disk.
+        writer.index.close().await;
+        drop(writer);
+
+        let reader = LocalHnswSegmentReader::from_segment(
+            &collection,
+            &vector_segment,
+            3,
+            Some(persist_path),
+            sqlite,
+        )
+        .await
+        .expect("reader should load persisted index");
+
+        let inner = reader.index.inner.read().await;
+        assert_eq!(inner.index.len(), 1500);
+        for i in 0..1500 {
+            let emb = inner
+                .index
+                .get((i + 1) as usize)
+                .expect("get should not error")
+                .expect("embedding should exist");
+            assert!((emb[0] - i as f32).abs() < 0.001);
+        }
     }
 }
